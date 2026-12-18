@@ -18,7 +18,7 @@ export default defineConfig({
       mapper: './src/mapper.ts',
     },
     // Drivers and oxlint stay external peers; everything else is bundled per entry.
-    external: ['mysql2', 'mysql2/promise', 'postgres', 'synckit', 'oxlint'],
+    external: ['mysql2', 'mysql2/promise', 'postgres', 'oxlint'],
     dts: true,
     // tsdown defaults to `.mjs` / `.d.mts` for node; `exports` points at `.js` / `.d.ts`.
     outExtensions: () => ({ js: '.js', dts: '.d.ts' }),
