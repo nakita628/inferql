@@ -1,0 +1,48 @@
+name: Delete closed branch
+
+# Deletes the head branch of a pull request closed without being merged. A merged one is deleted
+# by the repository setting "Automatically delete head branches" (delete_branch_on_merge), which
+# has no counterpart for a pull request that is only closed.
+#
+# The trigger is `pull_request`, not `pull_request_target`: since 2 December 2026 GitHub blocks
+# `pull_request_target` in public repositories unless an Actions event policy allows it, and every
+# run ended in `startup_failure` with no job. `pull_request` gives the token of a pull request
+# from a fork read access only, which is fine: the job skips a fork, along with the default branch
+# and a branch another open pull request is based on (deleting it would close that pull request).
+# Nothing is checked out and no code from the pull request runs; the job only deletes a branch of
+# this repository through the API. One thing is lost: GitHub starts no `pull_request` run for a
+# pull request with merge conflicts, so the branch of one closed in that state stays.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  delete:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.merged == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != github.event.repository.default_branch
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Delete the head branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(gh pr list --state open --base "$BRANCH" --json number --jq '.[].number')" ]; then
+            echo "$BRANCH is the base of an open pull request; kept"
+            exit 0
+          fi
+          if ! gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" >/dev/null 2>&1; then
+            echo "$BRANCH is already gone"
+            exit 0
+          fi
+          gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$BRANCH"
+          echo "deleted $BRANCH"

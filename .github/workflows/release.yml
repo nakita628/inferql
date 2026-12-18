@@ -134,7 +134,9 @@ jobs:
     steps:
       # GitHub can still be working out whether a pull request it has just updated is mergeable,
       # so the merge is tried a few times. A re-run finds the pull request merged already, and only
-      # starts the release.
+      # starts the release. The version branch is then deleted: "Automatically delete head
+      # branches" left it behind after a merge made with the workflow's token, and changesets/action
+      # creates it again for the next release.
       - name: Merge the version pull request and start the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -156,4 +158,9 @@ jobs:
             fi
             sleep 10
           done
+          branch=$(gh pr view "$NUMBER" --json headRefName --jq .headRefName)
+          if gh api "repos/$GH_REPO/git/ref/heads/$branch" >/dev/null 2>&1; then
+            gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$branch"
+            echo "deleted $branch"
+          fi
           gh workflow run release.yml --ref main
