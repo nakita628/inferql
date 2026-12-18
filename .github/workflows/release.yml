@@ -1,15 +1,27 @@
 name: Release
 
 # Changesets on every push to main, with both registries reached through OIDC trusted publishing,
-# so no npm or Marketplace token is stored in the repository.
+# so no npm or Marketplace token is stored in the repository. Nobody has to approve a release: a
+# pull request merged with a changeset is published by the runs its merge starts, and one merged
+# without a changeset releases nothing.
 #
+# - `check` runs what Lint runs (`vp run check`) on the commit at hand first: a commit that fails
+#   it is neither versioned nor published.
 # - While .changeset/ holds changesets, changesets/action opens (or updates) a "Version Packages"
 #   pull request that runs `pnpm changeset:version`: the new versions and CHANGELOG.md entries.
-# - Once that pull request is merged and no changesets are left, it runs `pnpm release`:
-#   `changeset publish` publishes every public package whose version is not on npm yet (inferql)
-#   and tags the private ones (vscode-inferql), then `vsce publish --oidc --skip-duplicate`
-#   publishes the extension to the VS Code Marketplace when its version is new. The action then
-#   pushes the tags and creates a GitHub release for each, through the GitHub API.
+#   `merge` merges it and starts this workflow again on main: GitHub starts no workflow for what
+#   the workflow's token does, except a workflow_dispatch, so the merge itself starts neither this
+#   workflow nor Lint.
+# - Once no changesets are left, it runs `pnpm release`: `changeset publish` publishes every
+#   public package whose version is not on npm yet (inferql) and tags the private ones
+#   (vscode-inferql), then `vsce publish --oidc --skip-duplicate` publishes the extension to the
+#   VS Code Marketplace when its version is new. The action then pushes the tags and creates a
+#   GitHub release for each, through the GitHub API.
+#
+# The repository has to let GitHub Actions create pull requests (Settings → Actions → General →
+# Workflow permissions → "Allow GitHub Actions to create and approve pull requests"): without it,
+# changesets/action stops with "GitHub Actions is not permitted to create or approve pull
+# requests" and nothing is released.
 #
 # Trusted publishing has to be configured on both sides for repository nakita628/inferql and workflow
 # release.yml, with no environment (the job below runs without a GitHub environment, so the
@@ -29,15 +41,42 @@ on:
   push:
     branches:
       - main
+  # `merge` starts it once the version pull request is merged; by hand, it retries a release.
+  workflow_dispatch: {}
 
 permissions: {}
 
+# One run at a time, so two runs never version or publish at once. GitHub keeps at most one run
+# waiting and replaces it with a newer one, which loses nothing: the newer run's commit holds all
+# the older one's did, and changesets decides what to do from the commit alone.
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
+  # What Lint checks, on the commit this run versions or publishes: Lint does not run on the merge
+  # of the version pull request, and a main that fails it is not released.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: voidzero-dev/setup-vp@49c3e4e92c52e7f8392712a9267bbe71c5ab30e5 # v1.19.0
+        with:
+          node-version: '24'
+          cache: true
+
+      - run: vp install --frozen-lockfile
+
+      - run: vp run check
+
   release:
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -47,6 +86,9 @@ jobs:
       pull-requests: write
       # The OIDC token that npm and the Marketplace exchange for a short-lived publish credential.
       id-token: write
+    outputs:
+      # The "Version Packages" pull request, when this run opened or updated one.
+      version-pull-request: ${{ steps.changesets.outputs.pr-number }}
     steps:
       # changesets/action pushes the version commit and the tags through the GitHub API with its
       # own `github-token`, so the checkout keeps no credentials.
@@ -64,7 +106,8 @@ jobs:
 
       # setup-vp puts `vp` on PATH, not `pnpm`; `vp run` runs the root scripts with both available,
       # which `changeset publish` (pnpm publish) and the extension's publish script need.
-      - uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+      - id: changesets
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           version-script: vp run changeset:version
           publish-script: vp run release
@@ -73,3 +116,44 @@ jobs:
         env:
           # @changesets/changelog-github reads pull requests and authors with it.
           GITHUB_TOKEN: ${{ github.token }}
+
+  # Merges the "Version Packages" pull request as soon as it is opened or updated: `changeset
+  # version` wrote it from changesets reviewed in their own pull requests. Then starts this
+  # workflow on main, and that run publishes what the merge versioned.
+  merge:
+    needs: release
+    if: needs.release.outputs.version-pull-request != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Start this workflow on main.
+      actions: write
+      # Merge the pull request into main: `gh pr merge` needs both.
+      contents: write
+      pull-requests: write
+    steps:
+      # GitHub can still be working out whether a pull request it has just updated is mergeable,
+      # so the merge is tried a few times. A re-run finds the pull request merged already, and only
+      # starts the release.
+      - name: Merge the version pull request and start the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.release.outputs.version-pull-request }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            state=$(gh pr view "$NUMBER" --json state --jq .state || true)
+            if [ "$state" = MERGED ]; then
+              break
+            fi
+            if [ "$state" = OPEN ] && gh pr merge "$NUMBER" --squash; then
+              break
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              echo "::error::Could not merge the version pull request #$NUMBER (state: ${state:-unknown})"
+              exit 1
+            fi
+            sleep 10
+          done
+          gh workflow run release.yml --ref main
